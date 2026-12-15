@@ -3,7 +3,7 @@ channels = ["conda-forge"]
 name = "ai-notebooks"
 version = "0.1.0"
 exclude-newer = "0d"
-platforms = [{platform = "linux-64", glibc = "2.42"}, "linux-64"]
+platforms = [{subdir = "linux-64", glibc = "2.42"}, "linux-64"]
 
 [dependencies]
 ray-tune = ">=2.59.0,<3"
@@ -34,14 +34,18 @@ ninja = ">=1.13.2,<2"
 libflac = ">=1.5.0,<2"
 nanobind = ">=3.1.0,<4"
 pyright = ">=1.1.414,<2"
+libcurl = ">=8.23.0,<9"
+glaze = ">=9.1.0,<10"
+fftw = ">=3.3.11,<4"
 
 [pypi-options]
 extra-index-urls = ["https://download.pytorch.org/whl/cpu"]
 
 [tasks]
-config = "cmake -S ./wave_renderer -B ./wave_renderer/build -GNinja $CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
-build = { cmd = "cmake --build ./wave_renderer/build -j", depends-on = ["config"] }
-exec = { cmd = "python -m wave_renderer.main" }
+config = "cmake -S ./asr -B ./asr/build -GNinja $CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+build = { cmd = "cmake --build ./asr/build -j", depends-on = ["config"] }
+# exec = { cmd = "python -m wave_renderer.main" }
+exec = {cmd = "./asr/build/dataset_processor", env = {HF_TOKEN = "HF_TOKEN"}} # REMOVE
 
 
 [target.linux-64.dependencies]
