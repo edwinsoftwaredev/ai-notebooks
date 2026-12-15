@@ -1,18 +1,19 @@
+#include "decoder.hpp"
+
 #include <algorithm>
 #include <arrow/io/api.h>
 #include <arrow/scalar.h>
 #include <arrow/table.h>
 #include <arrow/type_fwd.h>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <numbers>
 #include <parquet/arrow/reader.h>
 
 #include <FLAC++/decoder.h>
-
-#include <nanobind/nanobind.h>
-#include <nanobind/ndarray.h>
+#include <parquet/properties.h>
 
 /*
  * Set these to their max values.
@@ -20,13 +21,8 @@
 constexpr int BLOCK_SIZE = 4096;
 constexpr int CHANNELS = 1;
 
-namespace nb = nanobind;
-
 using OutputFrame = std::array<int16_t, BLOCK_SIZE * CHANNELS>;
 using OutputWave = std::vector<int16_t>; // note that reallocation takes O(n)
-
-using AudioWaveBatch =
-    nb::ndarray<float, nb::numpy, nb::ndim<3>, nb::c_contig>;
 
 class Decoder : public FLAC::Decoder::Stream {
 public:
@@ -71,6 +67,7 @@ protected:
     auto sample_rate = frame->header.sample_rate;
     auto bits_per_sample = frame->header.bits_per_sample;
 
+    // TODO: write directly to ouput_wave
     for (int i = 0; i < blocksize; ++i) {
       for (int j = 0; j < channels; ++j) {
         this->output_[i * channels + j] = static_cast<int16_t>(buffer[j][i]);
@@ -99,8 +96,8 @@ private:
   OutputWave &output_wave_;
 };
 
-arrow::Result<std::shared_ptr<arrow::Table>> read_parquet() {
-  const std::string path_to_file = "wave_renderer/dataset";
+arrow::Result<std::shared_ptr<arrow::Table>>
+read_parquet(std::string path_to_file) {
   arrow::MemoryPool *pool = arrow::default_memory_pool();
   std::shared_ptr<arrow::io::RandomAccessFile> input;
   ARROW_ASSIGN_OR_RAISE(input, arrow::io::ReadableFile::Open(path_to_file));
@@ -182,67 +179,43 @@ private:
   }
 };
 
-class FLACDatasetIter {
+using ArrowReaderData =
+    std::pair<std::string, std::shared_ptr<arrow::BinaryScalar>>;
+
+class ParquetIter::ArrowReader {
 public:
-  explicit FLACDatasetIter() : table(*read_parquet()) {}
+  ArrowReader() {}
 
-  AudioWaveBatch next_batch() {
-    auto *batch = new std::vector<float>();
-    // note that nb::ndarray requires a storage with a contiguous layout
-    // when the Order template argument is set to nb::c_contig
-
-    const auto &[audio_path, audio_bin] = this->next_audio();
-    const FLAC__byte *audio_bin_buff = audio_bin->value->data();
-    auto audio_size = audio_bin->value->size();
-    auto output_wave = std::make_unique<OutputWave>();
-    size_t output_end = 0;
-
-    Decoder decoder(audio_bin_buff, audio_size, this->output_frame, &output_end,
-                    *output_wave);
-
-    auto init_status = decoder.init();
-
-    if (init_status != FLAC__STREAM_DECODER_INIT_STATUS_OK)
-      throw -1;
-
-    decoder.process_until_end_of_stream();
-
-    decoder.finish();
-
-    const float SAMPLE_RATE = 16000.0;          // 16KHz
-    const float FRAME_DURATION = 25.0 / 1000.0; // 25 ms = 0.025 s
-    const float OFFSET_DURATION = 10.0 / 1000.0;
-    const int FRAME_SIZE = SAMPLE_RATE * FRAME_DURATION;
-    const int OFFSET = std::max<float>(1.0, SAMPLE_RATE * OFFSET_DURATION);
-
-    /* [0, K) positive discrete frequency bands.
-     * Freqs in the range [K, N) are negative.
-     */
-    const size_t K = FRAME_SIZE / 2 + 1;
-    const size_t n_frames = (output_wave->size() + OFFSET - 1) / OFFSET;
-
-    auto spectrogram = AudioWave::to_spectrogram(
-        *output_wave, SAMPLE_RATE, FRAME_DURATION, OFFSET_DURATION);
-
-    batch->insert(batch->end(), spectrogram.begin(), spectrogram.end());
-
-    // Delete 'batch' when the 'owner' capsule expires
-    nb::capsule owner(batch, [](void *p) noexcept {
-      delete static_cast<std::vector<float> *>(p);
-    });
-
-    // increment this->cur_audio_idx
-
-    return AudioWaveBatch(batch->data(), {1, n_frames, K}, owner);
+  void open(std::string& path) {
+    this->table = *read_parquet(path);
+    this->cur_row_idx = 0;
   }
 
-private:
-  long cur_audio_idx = 0;
-  int batch_size = 1;
-  std::shared_ptr<arrow::Table> table;
-  OutputFrame output_frame;
+  void close() {
+    this->cur_row_idx = 0;
+    this->table.reset();
+  }
 
-  std::pair<std::string, std::shared_ptr<arrow::BinaryScalar>> next_audio() {
+  std::vector<float> next() {
+    auto waveform = this->flac_decode(this->get_data());
+
+    const size_t n_frames = (waveform->size() + OFFSET - 1) / OFFSET;
+
+    auto spectrogram = AudioWave::to_spectrogram(
+        *waveform, SAMPLE_RATE, FRAME_DURATION, OFFSET_DURATION);
+
+    // TODO: return size of each spectrogram
+
+    return spectrogram;
+  }
+
+  bool has_next() { return this->table->num_rows() > this->cur_row_idx; }
+
+private:
+  int cur_row_idx = 0;
+  std::shared_ptr<arrow::Table> table;
+
+  ArrowReaderData get_data() {
     auto audio_col = this->table->GetColumnByName("audio");
     auto struct_type =
         std::static_pointer_cast<arrow::StructType>(audio_col->type());
@@ -250,7 +223,7 @@ private:
     int bytes_idx = struct_type->GetFieldIndex("bytes");
     int path_idx = struct_type->GetFieldIndex("path");
 
-    auto audio_scalar = *audio_col->GetScalar(this->cur_audio_idx);
+    auto audio_scalar = *audio_col->GetScalar(this->cur_row_idx++);
     auto audio_struct =
         std::static_pointer_cast<arrow::StructScalar>(audio_scalar);
 
@@ -264,10 +237,51 @@ private:
 
     return {audio_path->ToString(), audio_bin};
   }
+
+  std::unique_ptr<OutputWave> flac_decode(ArrowReaderData data) {
+    const auto &[audio_path, audio_bin] = data;
+    const FLAC__byte *audio_bin_buff = audio_bin->value->data();
+    auto audio_size = audio_bin->value->size();
+    auto output_wave = std::make_unique<OutputWave>();
+    size_t output_end = 0;
+    OutputFrame output_frame;
+
+    Decoder decoder(audio_bin_buff, audio_size, output_frame, &output_end,
+                    *output_wave);
+
+    auto init_status = decoder.init();
+
+    if (init_status != FLAC__STREAM_DECODER_INIT_STATUS_OK)
+      throw -1;
+
+    decoder.process_until_end_of_stream();
+    decoder.finish();
+
+    return output_wave;
+  }
 };
 
-NB_MODULE(decoder, m) {
-  nb::class_<FLACDatasetIter>(m, "FLACDatasetIter")
-      .def(nb::init())
-      .def("next_batch", &FLACDatasetIter::next_batch);
+ParquetIter::ParquetIter() : reader(std::make_unique<ArrowReader>()) {};
+ParquetIter::~ParquetIter() = default;
+
+std::vector<float> ParquetIter::next() { return this->reader->next(); }
+
+bool ParquetIter::has_next() { return this->reader->has_next(); }
+
+void ParquetIter::open(std::string path) {
+  this->parquet_file = path;
+  this->reader->open(this->parquet_file);
 }
+
+void ParquetIter::close() { this->reader->close(); }
+
+void ParquetIter::remove() {
+  this->reader->close();
+  std::filesystem::remove(this->parquet_file);
+}
+
+// NB_MODULE(decoder, m) {
+//   nb::class_<FLACDatasetIter>(m, "FLACDatasetIter")
+//       .def(nb::init())
+//       .def("next_batch", &FLACDatasetIter::next_batch);
+// }

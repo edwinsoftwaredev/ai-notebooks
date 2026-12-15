@@ -33,39 +33,22 @@ def read_dataset():
 
 def plot_frame():
     import os
-    from wave_renderer.decoder import FLACDatasetIter
+    import wave_renderer.build.decoder as decoder
     import numpy as np
     import matplotlib.pyplot as plt
 
     secret_value_0 = os.getenv("WAVE_RENDERER_WANDB_API_KEY")
     wandb.login(key=secret_value_0)
 
-    dataset_iter = FLACDatasetIter()
-    # audio_wave = dataset_iter.next_batch()[0]
+    dataset_iter = decoder
     spectrogram = dataset_iter.next_batch()[0]
 
     SAMPLE_RATE = 16000
-    # SAMPLES = audio_wave.size
-    # time_axis = np.arange(SAMPLES) / SAMPLE_RATE
 
     wandb.init(
         project="wave_renderer",
         group="experiment_1",
     )
-
-    # table = wandb.Table(
-    #     data=np.column_stack((time_axis, audio_wave)),
-    #     columns=["time", "amplitude"]
-    # )
-
-    # wandb.log({
-    #     "audio_1": wandb.plot.line(
-    #         table,
-    #         x="time",
-    #         y="amplitude",
-    #         title="Audio_1 wave",
-    #     )
-    # })
 
     # Convert magnitude to decibels
     spectrogram_db = 20 * np.log10(np.maximum(spectrogram, 1e-10))
